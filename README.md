@@ -52,7 +52,11 @@
 
 ## 使用
 
-用瀏覽器打開 `www/index.html`。不用登入就能看排名；登錄比賽要先註冊或登入。
+網址：**https://germman1210.github.io/badminton-ranking/**（手機、電腦都能開，可以直接分享給其他人）
+
+也可以在自己電腦上用瀏覽器打開 `www/index.html`，資料一樣是雲端那一份。
+
+不用登入就能看排名；登錄比賽要先註冊或登入。
 
 - App 切回畫面時會自動抓最新資料，也可以按右上角的重新整理。
 - 沒有網路時會顯示上次載入的資料，但不能修改。
@@ -86,6 +90,17 @@ supabase/schema.sql     資料表、權限規則、資料庫函式
 tests/test.html         單元測試，用瀏覽器打開就會執行
 tests/fake-supabase.js  自動化測試用的假資料庫（模擬 schema.sql 的權限規則）
 ```
+
+## 更新網站
+
+網站由 GitHub Pages 提供，內容是 `gh-pages` 分支（也就是 `www` 資料夾）。修改程式並提交到 `main` 之後，執行：
+
+```
+git push origin main
+git push origin "$(git subtree split --prefix www main)":refs/heads/gh-pages
+```
+
+約 1 分鐘後網站就會更新。
 
 ## 注意
 
