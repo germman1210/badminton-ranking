@@ -41,12 +41,36 @@
   const sameName = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
   function validGames(g) {
-    return Array.isArray(g) && g.length >= 1 && g.length <= 3 && g.every((x) => x &&
+    if (!Array.isArray(g) || g.length < 1 || g.length > 3) return false;
+    if (!g.every((x) => x &&
       Number.isInteger(x.a) && Number.isInteger(x.b) &&
-      x.a >= 0 && x.b >= 0 && x.a <= 99 && x.b <= 99 && x.a !== x.b);
+      x.a >= 0 && x.b >= 0 && x.a <= 99 && x.b <= 99 && x.a !== x.b)) return false;
+    if (g.length === 2) return (g[0].a > g[0].b) === (g[1].a > g[1].b);
+    if (g.length === 3) return (g[0].a > g[0].b) !== (g[1].a > g[1].b);
+    return true;
+  }
+
+  function matchSignature(date, a, b, games) {
+    const swapped = a > b;
+    const p1 = swapped ? b : a;
+    const p2 = swapped ? a : b;
+    const scoreStr = (games || []).map((g) => (swapped ? `${g.b}:${g.a}` : `${g.a}:${g.b}`)).join(',');
+    return `${date}|${p1}|${p2}|${scoreStr}`;
+  }
+
+  function maxAllowedDate() {
+    return zoneDate.format(new Date(Date.now() + 86400000));
+  }
+
+  /** 對應資料庫的 member_min_date()：台灣時間今天往前 14 天 */
+  function memberMinDate() {
+    const [y, m, d] = zoneDate.format(new Date()).split('-').map(Number);
+    const t = new Date(Date.UTC(y, m - 1, d - 14));
+    return t.toISOString().slice(0, 10);
   }
 
   function checkMatchRow(row) {
+    if (row.played_on && row.played_on > maxAllowedDate()) return raise('比賽日期不能是未來');
     if (row.player_a === row.player_b) return fail('23514', 'violates check constraint "matches_different_players"');
     if (!validGames(row.games)) return fail('23514', 'violates check constraint "matches_games_check"');
     if (!db.players.some((p) => p.id === row.player_a) || !db.players.some((p) => p.id === row.player_b)) {
@@ -83,7 +107,7 @@
       if (db.users.some((u) => u.email === mail)) return noUser({ code: 'user_already_exists', message: 'User already registered' });
       const user = { id: `user-${db.seq++}`, email: mail };
       db.users.push({ ...user, password });
-      db.profiles.push({ id: user.id, email: mail, player_id: null, role: 'member', created_at: nowIso() });
+      db.profiles.push({ id: user.id, email: mail, player_id: null, role: 'pending', created_at: nowIso() });
       db.session = { user };
       save();
       emit('SIGNED_IN');
@@ -126,6 +150,7 @@
       this.withCount = false;
       this.orderBy = null;
       this.rangeArgs = null;
+      this.limitCount = null;
       this.mode = 'many';
       this.payload = null;
     }
@@ -139,9 +164,11 @@
     insert(row) { this.op = 'insert'; this.payload = row; return this; }
     update(fields) { this.op = 'update'; this.payload = fields; return this; }
     delete() { this.op = 'delete'; return this; }
-    eq(column, value) { this.filters.push([column, value]); return this; }
+    eq(column, value) { this.filters.push(['eq', column, value]); return this; }
+    gt(column, value) { this.filters.push(['gt', column, value]); return this; }
     order(column, options) { this.orderBy = [column, !options || options.ascending !== false]; return this; }
     range(from, to) { this.rangeArgs = [from, to]; return this; }
+    limit(n) { this.limitCount = n; return this; }
     single() { this.mode = 'single'; return this; }
     maybeSingle() { this.mode = 'maybe'; return this; }
 
@@ -150,7 +177,7 @@
     }
 
     matches(row) {
-      return this.filters.every(([c, v]) => row[c] === v);
+      return this.filters.every(([op, c, v]) => (op === 'gt' ? row[c] > v : row[c] === v));
     }
 
     finish(rows, total) {
@@ -168,6 +195,7 @@
 
     exec() {
       if (this.op === 'select') {
+        if (this.table === 'profiles' && !uid()) return fail('42501', 'permission denied for table profiles');
         let rows = visibleRows(this.table).filter((r) => this.matches(r));
         if (this.orderBy) {
           const [col, asc] = this.orderBy;
@@ -175,6 +203,7 @@
         }
         const total = rows.length;
         if (this.rangeArgs) rows = rows.slice(this.rangeArgs[0], this.rangeArgs[1] + 1);
+        if (this.limitCount !== null) rows = rows.slice(0, this.limitCount);
         return this.finish(clone(rows), total);
       }
       if (this.op === 'insert') return this.doInsert();
@@ -194,13 +223,29 @@
         return this.done([rec]);
       }
       if (this.table === 'matches') {
+        // 對應 stamp_match 觸發器（在 RLS 之前執行，給出清楚的錯誤訊息）
+        if (row.played_on && row.played_on > maxAllowedDate()) return raise('比賽日期不能是未來');
+        if (role() === 'pending') return raise('你的帳號還在等待管理員核准，核准後才能登錄比賽');
+        if (role() === 'member' && row.played_on < memberMinDate()) {
+          return raise(`一般成員只能登錄最近 14 天內的比賽（${memberMinDate()} 以後）`);
+        }
+        const hasArchived = [row.player_a, row.player_b].some((pid) => {
+          const pl = db.players.find((p) => p.id === pid);
+          return pl && pl.archived;
+        });
         const allowed = isEditor() ||
-          (role() === 'member' && myPlayerId() !== null && [row.player_a, row.player_b].includes(myPlayerId()));
+          (role() === 'member' && myPlayerId() !== null &&
+            [row.player_a, row.player_b].includes(myPlayerId()) && !hasArchived &&
+            row.played_on >= memberMinDate());
         if (!allowed) return rls('matches');
         const problem = checkMatchRow(row);
         if (problem) return problem;
+        const clientId = row.client_id || null;
+        if (clientId && db.matches.some((m) => m.client_id === clientId)) {
+          return fail('23505', 'duplicate key value violates unique constraint "matches_client_id_unique"');
+        }
         const rec = {
-          id: db.seq++, played_on: row.played_on, player_a: row.player_a, player_b: row.player_b,
+          id: db.seq++, client_id: clientId, played_on: row.played_on, player_a: row.player_a, player_b: row.player_b,
           games: row.games, note: row.note || '', created_by: uid(), created_at: nowIso(),
           updated_by: null, updated_at: null,
         };
@@ -232,7 +277,8 @@
           if ('name' in fields) r.name = String(fields.name).trim();
           if ('archived' in fields) r.archived = Boolean(fields.archived);
         } else {
-          Object.assign(r, clone(fields), { updated_by: uid(), updated_at: nowIso() });
+          const prevClientId = r.client_id || null;
+          Object.assign(r, clone(fields), { client_id: prevClientId, updated_by: uid(), updated_at: nowIso() });
         }
       }
       return this.done(targets.map((r) => ({ id: r.id })));
@@ -260,13 +306,6 @@
 
   // ---------- 資料庫函式 ----------
 
-  function needMember() {
-    if (role() === 'anon') return raise('請先登入');
-    if (role() === 'disabled') return raise('這個帳號已被停權');
-    if (myPlayerId() !== null) return raise('你的帳號已經綁定選手了');
-    return null;
-  }
-
   const RPC = {
     claimable_players() {
       const linked = new Set(db.profiles.map((p) => p.player_id).filter((x) => x !== null));
@@ -275,8 +314,10 @@
         .sort((a, b) => a.name.localeCompare(b.name)));
     },
     claim_player({ p_player_id: playerId }) {
-      const problem = needMember();
-      if (problem) return problem;
+      if (role() === 'anon') return raise('請先登入');
+      if (role() === 'disabled') return raise('這個帳號已被停權');
+      if (myPlayerId() === playerId) return ok(null);
+      if (myPlayerId() !== null) return raise('你的帳號已經綁定選手了');
       if (!db.players.some((p) => p.id === playerId && !p.archived)) return raise('找不到這位選手');
       if (db.profiles.some((p) => p.player_id === playerId)) return raise('這位選手已經被其他帳號綁定');
       me().player_id = playerId;
@@ -284,10 +325,15 @@
       return ok(null);
     },
     create_my_player({ p_name: rawName }) {
-      const problem = needMember();
-      if (problem) return problem;
+      if (role() === 'anon') return raise('請先登入');
+      if (role() === 'disabled') return raise('這個帳號已被停權');
       const name = String(rawName || '').trim();
       if (name.length < 1 || name.length > 20) return raise('名字要 1～20 個字');
+      if (myPlayerId() !== null) {
+        const bound = db.players.find((p) => p.id === myPlayerId());
+        if (bound && sameName(bound.name, name)) return ok(bound.id);
+        return raise('你的帳號已經綁定選手了');
+      }
       if (db.players.some((p) => sameName(p.name, name))) return raise(`已經有叫「${name}」的選手，請改選這位選手或換個名字`);
       const rec = { id: db.seq++, name, archived: false, created_at: nowIso(), created_by: uid() };
       db.players.push(rec);
@@ -297,7 +343,7 @@
     },
     admin_set_role({ p_user: userId, p_role: newRole }) {
       if (!isAdmin()) return raise('只有管理員可以設定權限');
-      if (!['member', 'editor', 'disabled'].includes(newRole)) return raise(`不支援的身分：${newRole}`);
+      if (!['pending', 'member', 'editor', 'disabled'].includes(newRole)) return raise(`不支援的身分：${newRole}`);
       if (userId === uid()) return raise('不能修改自己的身分');
       const p = db.profiles.find((x) => x.id === userId);
       if (!p) return raise('找不到這個帳號');
@@ -318,6 +364,15 @@
       save();
       return ok(null);
     },
+    admin_delete_matches_by({ p_user: userId }) {
+      if (!isAdmin()) return raise('只有管理員可以批次刪除比賽');
+      if (!userId) return raise('請指定帳號');
+      if (userId === uid()) return raise('不能用這個功能刪除自己登錄的比賽');
+      const before = db.matches.length;
+      db.matches = db.matches.filter((m) => m.created_by !== userId);
+      save();
+      return ok(before - db.matches.length);
+    },
     import_backup({ payload }) {
       if (!isAdmin()) return raise('只有管理員可以上傳備份');
       const idMap = new Map();
@@ -333,19 +388,28 @@
         }
         idMap.set(p.id, rec.id);
       }
+      const existingCounts = new Map();
+      for (const x of db.matches) {
+        const sig = matchSignature(x.played_on, x.player_a, x.player_b, x.games);
+        existingCounts.set(sig, (existingCounts.get(sig) || 0) + 1);
+      }
       const ordered = payload.matches.slice().sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : x.id - y.id));
       for (const m of ordered) {
         const a = idMap.get(m.playerA);
         const b = idMap.get(m.playerB);
         if (!a || !b) return raise(`比賽 ${m.id} 的選手不在備份裡`);
-        const same = db.matches.some((x) => x.played_on === m.date && x.player_a === a && x.player_b === b &&
-          JSON.stringify(x.games) === JSON.stringify(m.games));
-        if (same) {
+        const sig = matchSignature(m.date, a, b, m.games);
+        const rem = existingCounts.get(sig) || 0;
+        if (rem > 0) {
+          existingCounts.set(sig, rem - 1);
           skipped++;
           continue;
         }
+        const row = { played_on: m.date, player_a: a, player_b: b, games: clone(m.games), note: m.note || '' };
+        const problem = checkMatchRow(row);
+        if (problem) return problem;
         db.matches.push({
-          id: db.seq++, played_on: m.date, player_a: a, player_b: b, games: clone(m.games), note: m.note || '',
+          id: db.seq++, client_id: null, ...row,
           created_by: uid(), created_at: nowIso(), updated_by: null, updated_at: null,
         });
         matches++;
@@ -392,6 +456,15 @@
       if (!p) throw new Error(`no profile ${email}`);
       p.role = newRole;
       save();
+    },
+    /** 直接放一場比賽進資料庫（略過權限），用來模擬別人很久以前登錄的資料 */
+    seedMatch(row) {
+      const rec = {
+        id: db.seq++, client_id: null, note: '', updated_by: null, updated_at: null, created_at: nowIso(), ...row,
+      };
+      db.matches.push(rec);
+      save();
+      return rec.id;
     },
     /** 把某場比賽的登錄時間改成 days 天前 */
     ageMatch(id, days) {

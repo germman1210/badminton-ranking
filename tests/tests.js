@@ -64,6 +64,18 @@
     eq(Elo.appliedChange(2400, 1000, true, 0.75), 1);
     eq(Elo.appliedChange(1000, 2400, false, 0.75), -1);
   });
+  test('勝方與敗方對調（.5 邊界）計算結果完全對稱', () => {
+    const m2 = Elo.marginMultiplier(42, 22); // 21-11, 21-11 → 19.5
+    eq(Elo.appliedChange(1500, 1500, true, m2), 20);
+    eq(Elo.appliedChange(1500, 1500, false, m2), -20);
+    const m3 = Elo.marginMultiplier(49, 47); // 21-15, 7-21, 21-11 → 12.5
+    eq(Elo.appliedChange(1500, 1500, true, m3), 13);
+    eq(Elo.appliedChange(1500, 1500, false, m3), -13);
+    const rA = League.compute([P(1, 'A'), P(2, 'B')], [M(1, '2026-11-01', 1, 2, [[21, 11], [21, 11]])]);
+    const rB = League.compute([P(1, 'A'), P(2, 'B')], [M(1, '2026-11-01', 2, 1, [[11, 21], [11, 21]])]);
+    eq(rA.rating.get(1), rB.rating.get(1), 'A 積分應對稱');
+    eq(rA.rating.get(2), rB.rating.get(2), 'B 積分應對稱');
+  });
 
   // ---------- 比分檢查 ----------
 

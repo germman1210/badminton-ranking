@@ -49,9 +49,12 @@
       '23503': '這位選手有比賽紀錄，不能刪除（可以改用封存）',
       '23514': '名字要 1～20 個字',
     },
+    profile: {
+      '23505': '這位選手已經被其他帳號綁定',
+    },
     match: {
       '23503': '選手不存在',
-      '23514': '比賽資料不正確（兩邊不能是同一位選手，比分要是 1～3 局的整數）',
+      '23514': '比賽資料不正確（兩邊不能是同一位選手，比分須符合 1～3 局規則）',
     },
   };
 
@@ -113,14 +116,16 @@
     };
   }
 
-  function matchRow(m) {
-    return {
+  function matchRow(m, withClientId) {
+    const row = {
       played_on: m.date,
       player_a: m.playerA,
       player_b: m.playerB,
       games: m.games.map((g) => ({ a: g.a, b: g.b })),
       note: m.note || '',
     };
+    if (withClientId && m.clientId) row.client_id = m.clientId;
+    return row;
   }
 
   function toProfile(r) {
@@ -129,15 +134,15 @@
 
   // ---------- 讀取 ----------
 
-  /** 分頁讀完整張表（Supabase 每次最多回傳 1000 筆） */
+  /** 以 id 遞增做游標分頁，避免併發增刪造成位移漏讀（Supabase 每次最多回傳 1000 筆） */
   async function fetchAll(table, columns) {
     const rows = [];
-    let total = null;
+    let lastId = 0;
     for (;;) {
-      const from = rows.length;
-      const query = db().from(table).select(columns, from === 0 ? { count: 'exact' } : undefined)
+      const query = db().from(table).select(columns)
+        .gt('id', lastId)
         .order('id', { ascending: true })
-        .range(from, from + PAGE_SIZE - 1);
+        .limit(PAGE_SIZE);
       let res;
       try {
         res = await query;
@@ -145,10 +150,10 @@
         throw friendly(e);
       }
       if (res.error) throw friendly(res.error);
-      if (from === 0 && typeof res.count === 'number') total = res.count;
+      if (!res.data.length) return rows;
       rows.push(...res.data);
-      const done = total !== null ? rows.length >= total : res.data.length < PAGE_SIZE;
-      if (done || res.data.length === 0) return rows;
+      if (res.data.length < PAGE_SIZE) return rows;
+      lastId = res.data[res.data.length - 1].id;
     }
   }
 
@@ -201,7 +206,7 @@
   }
 
   async function claimPlayer(playerId) {
-    await run(db().rpc('claim_player', { p_player_id: playerId }));
+    await run(db().rpc('claim_player', { p_player_id: playerId }), 'profile');
   }
 
   async function createMyPlayer(name) {
@@ -223,24 +228,48 @@
 
   async function deletePlayer(id) {
     const rows = await run(db().from('players').delete().eq('id', id).select('id'), 'player');
-    if (!rows.length) throw new Error('你沒有權限刪除選手，或這位選手已不存在');
+    if (rows.length) return;
+    // 若選手已不存在視為冪等成功；仍存在表示權限不足
+    const existing = await run(db().from('players').select('id').eq('id', id).maybeSingle(), 'player');
+    if (existing) throw new Error('你沒有權限刪除選手');
   }
 
   // ---------- 比賽 ----------
 
   async function addMatch(match) {
-    const row = await run(db().from('matches').insert(matchRow(match)).select(MATCH_COLS).single(), 'match');
-    return toMatch(row);
+    const row = matchRow(match, true);
+    let res;
+    try {
+      res = await db().from('matches').insert(row).select(MATCH_COLS).single();
+    } catch (e) {
+      throw friendly(e, 'match');
+    }
+    if (res.error) {
+      // 冪等重試：同一個 client_id 已寫入時，回傳原本那筆比賽而不重複建立
+      if (String(res.error.code || '') === '23505' && row.client_id) {
+        const existing = await run(
+          db().from('matches').select(MATCH_COLS).eq('client_id', row.client_id).maybeSingle(),
+          'match',
+        );
+        if (existing) return toMatch(existing);
+        throw new Error('這場比賽已被刪除，請重新整理後確認');
+      }
+      throw friendly(res.error, 'match');
+    }
+    return toMatch(res.data);
   }
 
   async function updateMatch(id, match) {
-    const rows = await run(db().from('matches').update(matchRow(match)).eq('id', id).select('id'), 'match');
+    const rows = await run(db().from('matches').update(matchRow(match, false)).eq('id', id).select('id'), 'match');
     if (!rows.length) throw new Error('你沒有權限修改這場比賽，或比賽已不存在');
   }
 
   async function deleteMatch(id) {
     const rows = await run(db().from('matches').delete().eq('id', id).select('id'), 'match');
-    if (!rows.length) throw new Error('你沒有權限刪除這場比賽（一般成員只能刪除自己當天登錄的比賽）');
+    if (rows.length) return;
+    // 若比賽已不存在視為冪等成功；仍存在表示權限不足
+    const existing = await run(db().from('matches').select('id').eq('id', id).maybeSingle(), 'match');
+    if (existing) throw new Error('你沒有權限刪除這場比賽（一般成員只能刪除自己當天登錄的比賽）');
   }
 
   // ---------- 管理員 ----------
@@ -255,7 +284,13 @@
   }
 
   async function setProfilePlayer(userId, playerId) {
-    await run(db().rpc('admin_set_player', { p_user: userId, p_player_id: playerId }));
+    await run(db().rpc('admin_set_player', { p_user: userId, p_player_id: playerId }), 'profile');
+  }
+
+  /** 管理員：刪除某個帳號登錄的所有比賽，回傳刪除的場數 */
+  async function deleteMatchesBy(userId) {
+    const count = await run(db().rpc('admin_delete_matches_by', { p_user: userId }), 'match');
+    return Number(count) || 0;
   }
 
   /** 上傳備份（合併），回傳 { players, matches, skipped } 新增數量 */
@@ -288,6 +323,7 @@
     listProfiles,
     setRole,
     setProfilePlayer,
+    deleteMatchesBy,
     importBackup,
     clearAll,
   };
