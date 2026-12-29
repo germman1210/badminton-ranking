@@ -107,7 +107,7 @@
       if (db.users.some((u) => u.email === mail)) return noUser({ code: 'user_already_exists', message: 'User already registered' });
       const user = { id: `user-${db.seq++}`, email: mail };
       db.users.push({ ...user, password });
-      db.profiles.push({ id: user.id, email: mail, player_id: null, role: 'pending', created_at: nowIso() });
+      db.profiles.push({ id: user.id, email: mail, player_id: null, role: 'member', created_at: nowIso() });
       db.session = { user };
       save();
       emit('SIGNED_IN');
@@ -225,7 +225,6 @@
       if (this.table === 'matches') {
         // 對應 stamp_match 觸發器（在 RLS 之前執行，給出清楚的錯誤訊息）
         if (row.played_on && row.played_on > maxAllowedDate()) return raise('比賽日期不能是未來');
-        if (role() === 'pending') return raise('你的帳號還在等待管理員核准，核准後才能登錄比賽');
         if (role() === 'member' && row.played_on < memberMinDate()) {
           return raise(`一般成員只能登錄最近 14 天內的比賽（${memberMinDate()} 以後）`);
         }
@@ -343,7 +342,7 @@
     },
     admin_set_role({ p_user: userId, p_role: newRole }) {
       if (!isAdmin()) return raise('只有管理員可以設定權限');
-      if (!['pending', 'member', 'editor', 'disabled'].includes(newRole)) return raise(`不支援的身分：${newRole}`);
+      if (!['member', 'editor', 'disabled'].includes(newRole)) return raise(`不支援的身分：${newRole}`);
       if (userId === uid()) return raise('不能修改自己的身分');
       const p = db.profiles.find((x) => x.id === userId);
       if (!p) return raise('找不到這個帳號');

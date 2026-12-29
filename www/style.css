@@ -570,15 +570,6 @@ main {
   color: var(--win);
 }
 
-.tag.role-pending {
-  background: var(--warn-bg);
-  color: var(--warn-text);
-}
-
-.pending-list {
-  border-color: color-mix(in srgb, var(--warn-text) 40%, transparent);
-}
-
 .acc-actions {
   margin-top: 10px;
 }

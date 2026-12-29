@@ -12,12 +12,11 @@
   const TIME_ZONE = 'Asia/Taipei'; // 「當天可刪除」以台灣時間判斷，和資料庫規則一致
   const AUTO_REFRESH_MS = 30 * 1000; // 切回 App 時，超過這個時間就自動重新載入
   const MEMBER_DAYS = 14; // 一般成員只能登錄最近幾天內的比賽，和資料庫的 member_min_date() 一致
-  const ROLE_LABELS = { pending: '待核准', member: '一般成員', editor: '可修改資料', admin: '管理員', disabled: '已停權' };
+  const ROLE_LABELS = { member: '一般成員', editor: '可修改資料', admin: '管理員', disabled: '已停權' };
   const ROLE_HINTS = {
-    pending: '帳號正在等待管理員核准，核准後就能登錄自己的比賽。',
     member: `可以登錄自己有參加、最近 ${MEMBER_DAYS} 天內的比賽，當天可以刪除自己登錄的比賽。`,
     editor: '可以登錄、修改、刪除任何比賽，也可以管理選手。',
-    admin: '擁有全部權限，並可以核准新帳號、設定其他人的身分。',
+    admin: '擁有全部權限，並可以設定其他人的身分。',
     disabled: '帳號已停權，只能查看資料。',
   };
 
@@ -196,19 +195,13 @@
   async function loadData() {
     const seq = ++state.loadSeq;
     const userId = state.user ? state.user.id : null;
-    // 管理員順便載入帳號列表，才能提醒有新帳號在等待核准
-    const wantAccounts = Boolean(userId && isAdmin());
-    const [data, profile, accounts] = await Promise.all([
+    const [data, profile] = await Promise.all([
       Api.loadAll(),
       userId ? Api.myProfile(userId) : Promise.resolve(null),
-      wantAccounts ? Api.listProfiles().catch(() => null) : Promise.resolve(null),
     ]);
     if (seq !== state.loadSeq) return false;
     state.data = data;
-    if ((state.user ? state.user.id : null) === userId) {
-      state.profile = profile;
-      if (accounts) state.adminProfiles = accounts;
-    }
+    if ((state.user ? state.user.id : null) === userId) state.profile = profile;
     state.loaded = true;
     state.loadError = null;
     state.online = true;
@@ -379,11 +372,6 @@
         '<button type="button" class="link-btn" data-action="refresh">重試</button>';
     } else if (role() === 'disabled') {
       html = '你的帳號已被停權，只能查看資料。';
-    } else if (role() === 'pending' && state.loaded) {
-      html = '你的帳號正在等待管理員核准，核准後就能登錄比賽。' +
-        (myPlayer() ? '' : '<a href="#/link">先綁定選手</a>');
-    } else if (isAdmin() && pendingAccounts().length && parseRoute().name !== 'admin') {
-      html = `有 ${pendingAccounts().length} 個新帳號在等待核准。<a href="#/admin">前往核准</a>`;
     } else if (role() === 'member' && myPlayer() && myPlayer().archived && state.loaded) {
       html = '你綁定的選手已被封存，目前無法登錄新比賽。';
     } else if (role() === 'member' && !myPlayer() && state.loaded) {
@@ -554,12 +542,6 @@
         : emptyCard('無法讀取帳號資料', '連上網路後按重試，才能登錄比賽。', [{ action: 'refresh', label: '重試', primary: true }]);
     }
     if (role() === 'disabled') return emptyCard('帳號已停權', '停權的帳號只能查看資料，有問題請聯絡管理員。');
-    if (role() === 'pending') {
-      return myPlayer()
-        ? emptyCard('等待管理員核准', `你的帳號已綁定「${esc(myPlayer().name)}」。管理員核准後，就能登錄自己的比賽。`)
-        : emptyCard('等待管理員核准', '先綁定你是哪位選手，管理員核准後就能登錄比賽。',
-          [{ href: '#/link', label: '綁定選手', primary: true }]);
-    }
     if (role() === 'member' && myPlayer() && myPlayer().archived) {
       return emptyCard('選手已封存', '你綁定的選手已被封存，目前無法登錄新比賽。需要還原請聯絡管理員。');
     }
@@ -1191,7 +1173,7 @@
       location.replace('#/link');
       return;
     }
-    toast(role() === 'pending' ? '註冊完成！管理員核准後就能登錄比賽' : '註冊完成，可以開始登錄比賽了');
+    toast('註冊完成，可以開始登錄比賽了');
     location.replace('#/ranking');
   }
 
@@ -1226,10 +1208,6 @@
 
   // ---------- 權限管理（管理員） ----------
 
-  function pendingAccounts() {
-    return (state.adminProfiles || []).filter((acc) => acc.role === 'pending');
-  }
-
   /** 某個帳號登錄的比賽場數 */
   function matchesCreatedBy(userId) {
     return state.data.matches.filter((m) => m.createdBy === userId).length;
@@ -1239,18 +1217,12 @@
     if (!state.loaded) return notLoadedCard();
     if (!isAdmin()) return emptyCard('只有管理員可以使用', '', [{ href: '#/settings', label: '回設定' }]);
     if (state.adminProfiles === null) return loadingCard();
-    const pending = pendingAccounts();
-    const others = state.adminProfiles.filter((acc) => acc.role !== 'pending');
+    const accounts = state.adminProfiles;
     let html = '';
-    if (pending.length) {
-      html += `<h2 class="section-title">等待核准（${pending.length}）</h2>
-        <p class="hint page-hint">核准前請確認綁定的選手真的是本人。核准後才能登錄比賽。</p>
-        <ul class="list account-list pending-list">${pending.map(accountRow).join('')}</ul>`;
-    }
-    html += `<h2 class="section-title">所有帳號（${others.length}）</h2>
+    html += `<h2 class="section-title">所有帳號（${accounts.length}）</h2>
       <p class="hint page-hint">「可修改資料」可以修改、刪除任何比賽，也可以管理選手；「已停權」只能查看。
         有人亂登錄時，可以先停權，再刪除他登錄的比賽。</p>
-      <ul class="list account-list">${others.map(accountRow).join('')}</ul>`;
+      <ul class="list account-list">${accounts.map(accountRow).join('')}</ul>`;
     return html;
   }
 
@@ -1259,13 +1231,10 @@
     const fixedRole = self || acc.role === 'admin';
     const roleControl = fixedRole
       ? `<span class="tag role-${acc.role}">${ROLE_LABELS[acc.role] || acc.role}${self ? '（你）' : ''}</span>`
-      : `<select data-role-for="${acc.id}">${['pending', 'member', 'editor', 'disabled']
+      : `<select data-role-for="${acc.id}">${['member', 'editor', 'disabled']
         .map((r) => `<option value="${r}"${r === acc.role ? ' selected' : ''}>${ROLE_LABELS[r]}</option>`).join('')}</select>`;
     const count = matchesCreatedBy(acc.id);
     const actions = [];
-    if (acc.role === 'pending') {
-      actions.push(`<button type="button" class="btn small primary" data-action="approve-account" data-user="${acc.id}">核准</button>`);
-    }
     if (!self && count > 0) {
       actions.push(`<button type="button" class="btn small danger" data-action="delete-matches-by" data-user="${acc.id}">刪除他登錄的 ${count} 場比賽</button>`);
     }
@@ -1287,15 +1256,6 @@
       </div>
       ${actions.length ? `<div class="btn-row acc-actions">${actions.join('')}</div>` : ''}
     </li>`;
-  }
-
-  async function approveAccount(userId) {
-    const acc = (state.adminProfiles || []).find((x) => x.id === userId);
-    if (!acc) return;
-    const who = acc.playerId ? `（選手：${playerName(acc.playerId)}）` : '（還沒綁定選手）';
-    if (!confirm(`核准 ${acc.email}${who}？\n核准後他就能登錄自己有參加的比賽。`)) return;
-    await mutate(() => Api.setRole(acc.id, 'member'), `已核准 ${acc.email}`);
-    await afterAdmin();
   }
 
   async function deleteMatchesBy(userId) {
@@ -1359,12 +1319,10 @@
   function viewSettings() {
     let html = accountCardHtml();
     if (isAdmin()) {
-      const waiting = pendingAccounts().length;
       html += `<section class="card">
         <h3>管理</h3>
-        <p>核准新帳號、設定誰可以修改資料、停權帳號、刪除某個帳號登錄的所有比賽。</p>
-        ${waiting ? `<p class="msg warn">有 ${waiting} 個新帳號在等待核准</p>` : ''}
-        <a class="btn${waiting ? ' primary' : ''}" href="#/admin">權限管理</a>
+        <p>設定誰可以修改資料、停權帳號、刪除某個帳號登錄的所有比賽。</p>
+        <a class="btn" href="#/admin">權限管理</a>
       </section>`;
     }
     html += backupCardHtml();
@@ -1586,7 +1544,6 @@
         case 'rename-player': renamePlayer(id); break;
         case 'remove-player': removePlayer(id); break;
         case 'restore-player': restorePlayer(id); break;
-        case 'approve-account': approveAccount(target.dataset.user); break;
         case 'delete-matches-by': deleteMatchesBy(target.dataset.user); break;
         case 'logout': logout(); break;
         case 'export': exportBackup(state.data, '羽球排名備份'); break;

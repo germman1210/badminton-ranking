@@ -6,10 +6,9 @@
 -- 升級時請先執行這份檔案，再更新網站（新版網站需要這裡新增的欄位與函式）。
 --
 -- 身分（profiles.role）：
---   pending  待核准：新註冊帳號的預設身分。可以綁定選手，但要管理員核准後才能登錄比賽
 --   member   一般成員：只能登錄自己有參加、最近 14 天內的比賽；當天可刪除自己登錄的比賽
 --   editor   可修改資料：可新增/修改/刪除任何比賽與選手
---   admin    管理員：editor 的全部權限 + 核准帳號、設定別人的身分、批次刪除、上傳備份、清空資料
+--   admin    管理員：editor 的全部權限 + 設定別人的身分、批次刪除、上傳備份、清空資料
 --   disabled 停權：只能看，不能做任何修改
 --
 -- 設定管理員：先用 App 註冊你的帳號，再執行（Email 換成你的）：
@@ -91,15 +90,16 @@ create table if not exists public.profiles (
   id          uuid primary key references auth.users (id) on delete cascade,
   email       text,
   player_id   bigint unique references public.players (id) on delete set null,
-  role        text not null default 'pending'
-              check (role in ('pending', 'member', 'editor', 'admin', 'disabled')),
+  role        text not null default 'member'
+              check (role in ('member', 'editor', 'admin', 'disabled')),
   created_at  timestamptz not null default now()
 );
--- 舊版資料庫升級：加入「待核准」身分，新帳號預設為待核准（現有帳號的身分不變）
+-- 升級：曾經有過「待核准」身分（已取消），把還在待核准的帳號轉成一般成員，新帳號預設為一般成員
 alter table public.profiles drop constraint if exists profiles_role_check;
+update public.profiles set role = 'member' where role = 'pending';
 alter table public.profiles add constraint profiles_role_check
-  check (role in ('pending', 'member', 'editor', 'admin', 'disabled'));
-alter table public.profiles alter column role set default 'pending';
+  check (role in ('member', 'editor', 'admin', 'disabled'));
+alter table public.profiles alter column role set default 'member';
 
 -- 比賽（單打）
 create table if not exists public.matches (
@@ -240,9 +240,6 @@ begin
     raise exception '比賽日期不能是未來';
   end if;
   if tg_op = 'INSERT' then
-    if v_role = 'pending' then
-      raise exception '你的帳號還在等待管理員核准，核准後才能登錄比賽';
-    end if;
     if v_role = 'member' and new.played_on < public.member_min_date() then
       raise exception '一般成員只能登錄最近 14 天內的比賽（% 以後）', public.member_min_date();
     end if;
@@ -434,7 +431,7 @@ begin
 end;
 $$;
 
--- 管理員：設定別人的身分（核准 = 設為一般成員；也可設為待核准 / 可修改資料 / 停權）
+-- 管理員：設定別人的身分（一般成員 / 可修改資料 / 停權）
 create or replace function public.admin_set_role(p_user uuid, p_role text)
 returns void
 language plpgsql
@@ -443,7 +440,7 @@ set search_path = ''
 as $$
 begin
   if not public.is_admin() then raise exception '只有管理員可以設定權限'; end if;
-  if p_role not in ('pending', 'member', 'editor', 'disabled') then raise exception '不支援的身分：%', p_role; end if;
+  if p_role not in ('member', 'editor', 'disabled') then raise exception '不支援的身分：%', p_role; end if;
   if p_user = auth.uid() then raise exception '不能修改自己的身分'; end if;
   if exists (select 1 from public.profiles where id = p_user and role = 'admin') then
     raise exception '不能在 App 裡修改其他管理員的身分';
