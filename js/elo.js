@@ -32,21 +32,24 @@
   /**
    * 一場比賽後 A 的積分變化（B 的變化剛好是它的負值）。
    * 變化 = K × 比分係數 × (實際結果 − 預期勝率)
+   * 利用 1 − E(A, B) = E(B, A)，讓 A 勝與 B 勝在浮點運算上完全對稱；
    * 因為比分係數一定大於 0，贏的人一定加分、輸的人一定扣分。
    */
   function ratingChange(ratingA, ratingB, aWon, multiplier) {
-    const actual = aWon ? 1 : 0;
-    return K * multiplier * (actual - expectedScore(ratingA, ratingB));
+    return aWon
+      ? K * multiplier * expectedScore(ratingB, ratingA)
+      : -K * multiplier * expectedScore(ratingA, ratingB);
   }
 
   /**
    * 實際套用到積分的整數變化（A 的變化，B 為負值）。
-   * 四捨五入成整數，讓積分永遠是整數、雙方加減的分數完全相同；
+   * 對絕對值四捨五入再帶正負號，避免 Math.round(-x.5) 與 Math.round(+x.5) 不對稱，
+   * 確保無論由勝方或敗方登錄、雙方加減的分數與結果完全一致；
    * 實力差距極大時也保證贏方至少 +1、輸方至少 −1。
    */
   function appliedChange(ratingA, ratingB, aWon, multiplier) {
-    const rounded = Math.round(ratingChange(ratingA, ratingB, aWon, multiplier));
-    return aWon ? Math.max(1, rounded) : Math.min(-1, rounded);
+    const mag = Math.max(1, Math.round(Math.abs(ratingChange(ratingA, ratingB, aWon, multiplier))));
+    return aWon ? mag : -mag;
   }
 
   root.Elo = {

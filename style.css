@@ -216,7 +216,8 @@ h3 {
 /* 送出中：避免重複送出 */
 body.busy button[type="submit"],
 body.busy [data-action],
-body.busy select {
+body.busy select,
+body.busy .file-btn {
   pointer-events: none;
   opacity: 0.6;
 }
@@ -567,6 +568,19 @@ main {
 .tag.role-admin {
   background: var(--win-bg);
   color: var(--win);
+}
+
+.tag.role-pending {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.pending-list {
+  border-color: color-mix(in srgb, var(--warn-text) 40%, transparent);
+}
+
+.acc-actions {
+  margin-top: 10px;
 }
 
 .tag.role-disabled {

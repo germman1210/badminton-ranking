@@ -11,11 +11,13 @@
 
   const TIME_ZONE = 'Asia/Taipei'; // 「當天可刪除」以台灣時間判斷，和資料庫規則一致
   const AUTO_REFRESH_MS = 30 * 1000; // 切回 App 時，超過這個時間就自動重新載入
-  const ROLE_LABELS = { member: '一般成員', editor: '可修改資料', admin: '管理員', disabled: '已停權' };
+  const MEMBER_DAYS = 14; // 一般成員只能登錄最近幾天內的比賽，和資料庫的 member_min_date() 一致
+  const ROLE_LABELS = { pending: '待核准', member: '一般成員', editor: '可修改資料', admin: '管理員', disabled: '已停權' };
   const ROLE_HINTS = {
-    member: '可以登錄自己有參加的比賽，當天可以刪除自己登錄的比賽。',
+    pending: '帳號正在等待管理員核准，核准後就能登錄自己的比賽。',
+    member: `可以登錄自己有參加、最近 ${MEMBER_DAYS} 天內的比賽，當天可以刪除自己登錄的比賽。`,
     editor: '可以登錄、修改、刪除任何比賽，也可以管理選手。',
-    admin: '擁有全部權限，並可以設定其他人的身分。',
+    admin: '擁有全部權限，並可以核准新帳號、設定其他人的身分。',
     disabled: '帳號已停權，只能查看資料。',
   };
 
@@ -27,6 +29,7 @@
     loadError: null,
     online: true, // 最近一次和雲端同步是否成功
     syncedAt: null,
+    loadSeq: 0, // 遞增序號，避免較早發出的載入請求覆蓋較新的資料
     loadingPromise: null,
     busy: false,
     user: null,
@@ -52,7 +55,29 @@
 
   const localDateStr = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
   const todayStr = () => localDateStr(new Date());
+  /** 一般成員能登錄的最早日期（今天往前 MEMBER_DAYS 天） */
+  function memberMinDate() {
+    const d = new Date();
+    d.setDate(d.getDate() - MEMBER_DAYS);
+    return localDateStr(d);
+  }
   const zoneDate = (d) => zoneDateFormat.format(d);
+
+  function newUuid() {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+    const bytes = new Uint8Array(16);
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
 
   function fmtDate(s, withWeekday) {
     const [y, m, d] = s.split('-').map(Number);
@@ -150,7 +175,8 @@
   const isEditor = () => role() === 'editor' || role() === 'admin';
   const isAdmin = () => role() === 'admin';
   const myPlayerId = () => (state.user && state.profile ? state.profile.playerId : null);
-  const canRecord = () => isEditor() || (role() === 'member' && Boolean(player(myPlayerId())));
+  const myPlayer = () => player(myPlayerId());
+  const canRecord = () => isEditor() || (role() === 'member' && Boolean(myPlayer()) && !myPlayer().archived);
 
   function canDeleteMatch(m) {
     if (isEditor()) return true;
@@ -168,14 +194,28 @@
   }
 
   async function loadData() {
-    const data = await Api.loadAll();
+    const seq = ++state.loadSeq;
+    const userId = state.user ? state.user.id : null;
+    // 管理員順便載入帳號列表，才能提醒有新帳號在等待核准
+    const wantAccounts = Boolean(userId && isAdmin());
+    const [data, profile, accounts] = await Promise.all([
+      Api.loadAll(),
+      userId ? Api.myProfile(userId) : Promise.resolve(null),
+      wantAccounts ? Api.listProfiles().catch(() => null) : Promise.resolve(null),
+    ]);
+    if (seq !== state.loadSeq) return false;
     state.data = data;
+    if ((state.user ? state.user.id : null) === userId) {
+      state.profile = profile;
+      if (accounts) state.adminProfiles = accounts;
+    }
     state.loaded = true;
     state.loadError = null;
     state.online = true;
     state.syncedAt = new Date();
     Store.saveCache(data);
     recompute();
+    return true;
   }
 
   /** 從雲端重新載入並更新畫面。background：失敗時不跳錯誤訊息。 */
@@ -184,18 +224,27 @@
     if (!Api.isConfigured()) return Promise.resolve();
     if (state.loadingPromise) return state.loadingPromise;
     refreshBtn.classList.add('spinning');
-    state.loadingPromise = loadData()
+    const seqBefore = state.loadSeq;
+    const promise = loadData()
+      .then((applied) => {
+        if (applied) rerender();
+      })
       .catch((e) => {
+        // 期間若有更新的 loadData 啟動，不覆蓋其同步狀態
+        if (state.loadSeq > seqBefore + 1) return;
         state.online = false;
         if (!state.loaded) state.loadError = e.message;
         if (!background) toast(e.message, true);
+        rerender();
       })
-      .then(() => rerender())
       .finally(() => {
-        state.loadingPromise = null;
-        refreshBtn.classList.remove('spinning');
+        if (state.loadingPromise === promise) {
+          state.loadingPromise = null;
+          refreshBtn.classList.remove('spinning');
+        }
       });
-    return state.loadingPromise;
+    state.loadingPromise = promise;
+    return promise;
   }
 
   /** 執行一個修改動作，成功後重新載入資料。回傳是否成功。 */
@@ -330,7 +379,14 @@
         '<button type="button" class="link-btn" data-action="refresh">重試</button>';
     } else if (role() === 'disabled') {
       html = '你的帳號已被停權，只能查看資料。';
-    } else if (role() === 'member' && !player(myPlayerId()) && state.loaded) {
+    } else if (role() === 'pending' && state.loaded) {
+      html = '你的帳號正在等待管理員核准，核准後就能登錄比賽。' +
+        (myPlayer() ? '' : '<a href="#/link">先綁定選手</a>');
+    } else if (isAdmin() && pendingAccounts().length && parseRoute().name !== 'admin') {
+      html = `有 ${pendingAccounts().length} 個新帳號在等待核准。<a href="#/admin">前往核准</a>`;
+    } else if (role() === 'member' && myPlayer() && myPlayer().archived && state.loaded) {
+      html = '你綁定的選手已被封存，目前無法登錄新比賽。';
+    } else if (role() === 'member' && !myPlayer() && state.loaded) {
       html = '你的帳號還沒綁定選手，綁定後才能登錄比賽。<a href="#/link">現在綁定</a>';
     }
     bannerEl.innerHTML = html;
@@ -492,8 +548,21 @@
       return emptyCard('登入後才能登錄比賽', '不用登入也能看排名和比賽紀錄。',
         [{ href: '#/login', label: '登入', primary: true }, { href: '#/signup', label: '註冊' }]);
     }
-    if (!state.profile) return loadingCard();
+    if (!state.profile) {
+      return state.online
+        ? loadingCard()
+        : emptyCard('無法讀取帳號資料', '連上網路後按重試，才能登錄比賽。', [{ action: 'refresh', label: '重試', primary: true }]);
+    }
     if (role() === 'disabled') return emptyCard('帳號已停權', '停權的帳號只能查看資料，有問題請聯絡管理員。');
+    if (role() === 'pending') {
+      return myPlayer()
+        ? emptyCard('等待管理員核准', `你的帳號已綁定「${esc(myPlayer().name)}」。管理員核准後，就能登錄自己的比賽。`)
+        : emptyCard('等待管理員核准', '先綁定你是哪位選手，管理員核准後就能登錄比賽。',
+          [{ href: '#/link', label: '綁定選手', primary: true }]);
+    }
+    if (role() === 'member' && myPlayer() && myPlayer().archived) {
+      return emptyCard('選手已封存', '你綁定的選手已被封存，目前無法登錄新比賽。需要還原請聯絡管理員。');
+    }
     if (!canRecord()) {
       return emptyCard('還沒綁定選手', '綁定你是哪位選手後，就能登錄自己的比賽。', [{ href: '#/link', label: '綁定選手', primary: true }]);
     }
@@ -547,10 +616,16 @@
       ? match.games.map((g) => ({ a: String(g.a), b: String(g.b) }))
       : [{ a: '', b: '' }, { a: '', b: '' }];
 
-    return `<form id="match-form" class="card form" data-match-id="${editing ? match.id : ''}" novalidate autocomplete="off">
+    // 一般成員只能登錄最近 MEMBER_DAYS 天內的比賽；上次選的日期太舊就改回今天
+    const minDate = isEditor() ? '' : memberMinDate();
+    let dateValue = editing ? match.date : state.lastDate || today;
+    if (minDate && dateValue < minDate) dateValue = today;
+
+    return `<form id="match-form" class="card form" data-match-id="${editing ? match.id : ''}" data-client-id="${editing ? '' : newUuid()}" novalidate autocomplete="off">
       <div class="field">
         <label for="f-date">日期</label>
-        <input type="date" id="f-date" name="date" value="${editing ? match.date : state.lastDate || today}" max="${today}" required>
+        <input type="date" id="f-date" name="date" value="${dateValue}" max="${today}"${minDate ? ` min="${minDate}"` : ''} required>
+        ${minDate ? `<p class="hint">只能登錄最近 ${MEMBER_DAYS} 天內的比賽；更早的比賽請找管理員補登。</p>` : ''}
       </div>
       <div class="versus">${fieldA}<span class="vs" aria-hidden="true">VS</span>${fieldB}</div>
       <fieldset class="games">
@@ -615,8 +690,12 @@
     const errors = [];
     if (!d.a || !d.b) errors.push('請選擇兩位選手');
     else if (d.a === d.b) errors.push('兩邊不能是同一位選手');
+    else if (!player(d.a) || !player(d.b)) errors.push('所選的選手已不存在，請重新選擇');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(d.date)) errors.push('請選擇日期');
     else if (d.date > todayStr()) errors.push('日期不能是未來');
+    else if (!isEditor() && d.date < memberMinDate()) {
+      errors.push(`只能登錄最近 ${MEMBER_DAYS} 天內的比賽（${fmtDate(memberMinDate())} 以後），更早的比賽請找管理員補登`);
+    }
     const ev = League.evaluateGames(d.games);
     return { errors: errors.concat(ev.errors), warnings: ev.warnings };
   }
@@ -648,6 +727,10 @@
     const draft = { id: draftId, type: 'singles', date: d.date, playerA: d.a, playerB: d.b, games: d.games };
     const others = state.data.matches.filter((m) => m.id !== d.editId);
     const info = League.compute(state.data.players, others.concat([draft])).byMatch.get(draftId);
+    if (!info) {
+      box.innerHTML = '<p class="msg error">無法試算積分，請確認選手與比分</p>';
+      return;
+    }
     const winnerId = info.winner === 'A' ? d.a : d.b;
     const line = (side, id) => `<li><span class="pv-name">${esc(playerName(id))}</span>
       <span class="pv-change">${Math.round(info.before[side])} → ${Math.round(info.after[side])}</span>
@@ -674,7 +757,14 @@
     }
     if (warnings.length && !confirm(`${warnings.join('\n')}\n\n確定要儲存嗎？`)) return;
 
-    const payload = { date: d.date, playerA: d.a, playerB: d.b, games: d.games, note: d.note };
+    const payload = {
+      date: d.date,
+      playerA: d.a,
+      playerB: d.b,
+      games: d.games,
+      note: d.note,
+      clientId: d.editId ? null : (form.dataset.clientId || null),
+    };
     let saved = null;
     const ok = await mutate(async () => {
       if (d.editId) await Api.updateMatch(d.editId, payload);
@@ -944,19 +1034,19 @@
     </form>`;
   }
 
+  function chooserOptionsHtml(list, selected) {
+    if (list === null) return '<option value="">載入中…</option>';
+    const sel = selected !== undefined ? selected : (list.length === 0 ? 'new' : '');
+    return `<option value=""${sel === '' ? ' selected' : ''}>請選擇</option>${list
+      .map((p) => `<option value="${p.id}"${String(p.id) === sel ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}
+      <option value="new"${sel === 'new' ? ' selected' : ''}>我是新選手</option>`;
+  }
+
   function chooserHtml() {
     const list = state.claimable;
-    let options;
-    if (list === null) {
-      options = '<option value="">載入中…</option>';
-    } else {
-      options = `<option value="">請選擇</option>${list
-        .map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}
-        <option value="new"${list.length === 0 ? ' selected' : ''}>我是新選手</option>`;
-    }
     return `<div class="field">
         <label for="f-player">我是哪位選手</label>
-        <select id="f-player" name="player"${list === null ? ' disabled' : ''}>${options}</select>
+        <select id="f-player" name="player"${list === null ? ' disabled' : ''}>${chooserOptionsHtml(list)}</select>
         <p class="hint">名單裡已經有你，就選自己；沒有的話選「我是新選手」。</p>
       </div>
       <div class="field" id="new-name-field"${list !== null && list.length === 0 ? '' : ' hidden'}>
@@ -987,7 +1077,11 @@
   function viewLink() {
     if (!Api.isConfigured()) return needConfigCard();
     if (!state.user) return emptyCard('請先登入', '', [{ href: '#/login', label: '登入', primary: true }]);
-    if (!state.profile) return loadingCard();
+    if (!state.profile) {
+      return state.online
+        ? loadingCard()
+        : emptyCard('無法讀取帳號資料', '連上網路後按重試，才能綁定選手。', [{ action: 'refresh', label: '重試', primary: true }]);
+    }
     if (player(myPlayerId())) {
       return emptyCard('已經綁定選手', `你的帳號綁定的是「${esc(playerName(myPlayerId()))}」。要更改請聯絡管理員。`,
         [{ href: '#/settings', label: '回設定' }]);
@@ -1000,17 +1094,31 @@
     </form>`;
   }
 
-  /** 註冊 / 綁定頁：載入可選的選手後，只更新選單，保留已輸入的內容 */
+  /** 註冊 / 綁定頁：載入可選的選手後，只更新選單選項，保留已選項目與輸入中的名字 */
   async function afterChooser() {
     if (!document.getElementById('player-chooser')) return;
     try {
       state.claimable = await Api.claimablePlayers();
     } catch (e) {
-      state.claimable = [];
+      if (state.claimable === null) state.claimable = [];
       toast(e.message, true);
     }
-    const chooser = document.getElementById('player-chooser');
-    if (chooser) chooser.innerHTML = chooserHtml();
+    const select = document.getElementById('f-player');
+    if (!select) return;
+    const prev = select.disabled ? '' : select.value;
+    let next = '';
+    if (prev === 'new') {
+      next = 'new';
+    } else if (prev) {
+      if (state.claimable.some((p) => String(p.id) === prev)) next = prev;
+      else toast('剛剛選的選手已被綁定，請重新選擇', true);
+    } else if (state.claimable.length === 0) {
+      next = 'new';
+    }
+    select.innerHTML = chooserOptionsHtml(state.claimable, next);
+    select.value = next;
+    select.disabled = false;
+    toggleNewName(select.form);
   }
 
   function toggleNewName(form) {
@@ -1083,7 +1191,7 @@
       location.replace('#/link');
       return;
     }
-    toast('註冊完成，可以開始登錄比賽了');
+    toast(role() === 'pending' ? '註冊完成！管理員核准後就能登錄比賽' : '註冊完成，可以開始登錄比賽了');
     location.replace('#/ranking');
   }
 
@@ -1104,23 +1212,46 @@
   }
 
   async function logout() {
-    if (!(await mutate(() => Api.signOut()))) return;
-    state.user = null;
-    state.profile = null;
-    state.adminProfiles = null;
-    state.lastDate = null;
+    const ok = await mutate(async () => {
+      await Api.signOut();
+      state.user = null;
+      state.profile = null;
+      state.adminProfiles = null;
+      state.lastDate = null;
+    });
+    if (!ok) return;
     toast('已登出');
     render();
   }
 
   // ---------- 權限管理（管理員） ----------
 
+  function pendingAccounts() {
+    return (state.adminProfiles || []).filter((acc) => acc.role === 'pending');
+  }
+
+  /** 某個帳號登錄的比賽場數 */
+  function matchesCreatedBy(userId) {
+    return state.data.matches.filter((m) => m.createdBy === userId).length;
+  }
+
   function viewAdmin() {
     if (!state.loaded) return notLoadedCard();
     if (!isAdmin()) return emptyCard('只有管理員可以使用', '', [{ href: '#/settings', label: '回設定' }]);
     if (state.adminProfiles === null) return loadingCard();
-    return `<p class="hint page-hint">「可修改資料」可以修改、刪除任何比賽，也可以管理選手；「已停權」只能查看。</p>
-      <ul class="list account-list">${state.adminProfiles.map(accountRow).join('')}</ul>`;
+    const pending = pendingAccounts();
+    const others = state.adminProfiles.filter((acc) => acc.role !== 'pending');
+    let html = '';
+    if (pending.length) {
+      html += `<h2 class="section-title">等待核准（${pending.length}）</h2>
+        <p class="hint page-hint">核准前請確認綁定的選手真的是本人。核准後才能登錄比賽。</p>
+        <ul class="list account-list pending-list">${pending.map(accountRow).join('')}</ul>`;
+    }
+    html += `<h2 class="section-title">所有帳號（${others.length}）</h2>
+      <p class="hint page-hint">「可修改資料」可以修改、刪除任何比賽，也可以管理選手；「已停權」只能查看。
+        有人亂登錄時，可以先停權，再刪除他登錄的比賽。</p>
+      <ul class="list account-list">${others.map(accountRow).join('')}</ul>`;
+    return html;
   }
 
   function accountRow(acc) {
@@ -1128,8 +1259,16 @@
     const fixedRole = self || acc.role === 'admin';
     const roleControl = fixedRole
       ? `<span class="tag role-${acc.role}">${ROLE_LABELS[acc.role] || acc.role}${self ? '（你）' : ''}</span>`
-      : `<select data-role-for="${acc.id}">${['member', 'editor', 'disabled']
+      : `<select data-role-for="${acc.id}">${['pending', 'member', 'editor', 'disabled']
         .map((r) => `<option value="${r}"${r === acc.role ? ' selected' : ''}>${ROLE_LABELS[r]}</option>`).join('')}</select>`;
+    const count = matchesCreatedBy(acc.id);
+    const actions = [];
+    if (acc.role === 'pending') {
+      actions.push(`<button type="button" class="btn small primary" data-action="approve-account" data-user="${acc.id}">核准</button>`);
+    }
+    if (!self && count > 0) {
+      actions.push(`<button type="button" class="btn small danger" data-action="delete-matches-by" data-user="${acc.id}">刪除他登錄的 ${count} 場比賽</button>`);
+    }
     const taken = new Set(state.adminProfiles.filter((x) => x.id !== acc.id && x.playerId).map((x) => x.playerId));
     const playerOptions = '<option value="">未綁定</option>' + state.data.players
       .filter((p) => !taken.has(p.id))
@@ -1137,16 +1276,44 @@
       .map((p) => `<option value="${p.id}"${p.id === acc.playerId ? ' selected' : ''}>${esc(p.name)}${p.archived ? '（封存）' : ''}</option>`)
       .join('');
     const created = acc.createdAt ? `註冊於 ${fmtDate(localDateStr(new Date(acc.createdAt)))}` : '';
-    return `<li class="account-item">
+    return `<li class="account-item" id="acc-${acc.id}">
       <div class="acc-head">
         <span class="acc-email">${esc(acc.email || '（沒有 Email）')}</span>
-        <span class="sub">${created}</span>
+        <span class="sub">${created}${created ? ' · ' : ''}登錄了 ${count} 場比賽</span>
       </div>
       <div class="acc-controls">
         <label class="mini-field"><span>身分</span>${roleControl}</label>
         <label class="mini-field"><span>選手</span><select data-player-for="${acc.id}">${playerOptions}</select></label>
       </div>
+      ${actions.length ? `<div class="btn-row acc-actions">${actions.join('')}</div>` : ''}
     </li>`;
+  }
+
+  async function approveAccount(userId) {
+    const acc = (state.adminProfiles || []).find((x) => x.id === userId);
+    if (!acc) return;
+    const who = acc.playerId ? `（選手：${playerName(acc.playerId)}）` : '（還沒綁定選手）';
+    if (!confirm(`核准 ${acc.email}${who}？\n核准後他就能登錄自己有參加的比賽。`)) return;
+    await mutate(() => Api.setRole(acc.id, 'member'), `已核准 ${acc.email}`);
+    await afterAdmin();
+  }
+
+  async function deleteMatchesBy(userId) {
+    const acc = (state.adminProfiles || []).find((x) => x.id === userId);
+    if (!acc) return;
+    const count = matchesCreatedBy(userId);
+    if (!count) return;
+    const text = `刪除 ${acc.email} 登錄的全部 ${count} 場比賽？\n\n` +
+      '所有人的積分會重新計算，而且無法復原，建議先到設定頁匯出備份。\n' +
+      (acc.role === 'disabled' ? '' : '如果是有人亂登錄，記得也把他停權。\n') +
+      '\n確定要刪除嗎？';
+    if (!confirm(text)) return;
+    let deleted = 0;
+    const ok = await mutate(async () => {
+      deleted = await Api.deleteMatchesBy(userId);
+    });
+    if (ok) toast(`已刪除 ${deleted} 場比賽`);
+    await afterAdmin();
   }
 
   async function afterAdmin() {
@@ -1192,10 +1359,12 @@
   function viewSettings() {
     let html = accountCardHtml();
     if (isAdmin()) {
+      const waiting = pendingAccounts().length;
       html += `<section class="card">
         <h3>管理</h3>
-        <p>設定誰可以修改資料、停權帳號、修改帳號綁定的選手。</p>
-        <a class="btn" href="#/admin">權限管理</a>
+        <p>核准新帳號、設定誰可以修改資料、停權帳號、刪除某個帳號登錄的所有比賽。</p>
+        ${waiting ? `<p class="msg warn">有 ${waiting} 個新帳號在等待核准</p>` : ''}
+        <a class="btn${waiting ? ' primary' : ''}" href="#/admin">權限管理</a>
       </section>`;
     }
     html += backupCardHtml();
@@ -1224,7 +1393,9 @@
       </section>`;
     }
     const p = state.profile;
-    const roleHtml = p ? `<span class="tag role-${p.role}">${ROLE_LABELS[p.role] || p.role}</span>` : '讀取中…';
+    const roleHtml = p
+      ? `<span class="tag role-${p.role}">${ROLE_LABELS[p.role] || p.role}</span>`
+      : (state.online ? '讀取中…' : '離線，無法讀取');
     let playerHtml = '—';
     if (p) playerHtml = player(p.playerId) ? playerLink(p.playerId) : '<a href="#/link">尚未綁定，現在綁定</a>';
     return `<section class="card">
@@ -1248,7 +1419,7 @@
       <p class="hint">目前：${active} 位選手${archived ? `（另有 ${archived} 位封存）` : ''}、${state.data.matches.length} 場比賽</p>
       <div class="btn-row">
         <button type="button" class="btn primary" data-action="export">匯出備份</button>
-        ${isAdmin() ? '<label class="btn">上傳備份到雲端<input type="file" id="import-file" accept=".json,application/json" hidden></label>' : ''}
+        ${isAdmin() ? '<label class="btn file-btn">上傳備份到雲端<input type="file" id="import-file" accept=".json,application/json" hidden></label>' : ''}
       </div>
       ${isAdmin() ? '<p class="hint">上傳會和雲端資料合併：同名選手視為同一人，完全相同的比賽不會重複新增。</p>' : ''}
     </section>`;
@@ -1390,6 +1561,7 @@
   document.addEventListener('click', (e) => {
     const target = e.target.closest('[data-action]');
     if (target) {
+      if (state.busy) return;
       const id = Number(target.dataset.id);
       const form = target.closest('form');
       switch (target.dataset.action) {
@@ -1414,6 +1586,8 @@
         case 'rename-player': renamePlayer(id); break;
         case 'remove-player': removePlayer(id); break;
         case 'restore-player': restorePlayer(id); break;
+        case 'approve-account': approveAccount(target.dataset.user); break;
+        case 'delete-matches-by': deleteMatchesBy(target.dataset.user); break;
         case 'logout': logout(); break;
         case 'export': exportBackup(state.data, '羽球排名備份'); break;
         case 'export-legacy': exportBackup(state.legacy, '羽球排名舊資料'); break;
@@ -1455,10 +1629,29 @@
 
   document.addEventListener('change', (e) => {
     const t = e.target;
-    if (t.id === 'import-file') importFile(t);
-    else if (t.id === 'f-player') toggleNewName(t.form);
-    else if (t.dataset.roleFor) changeRole(t);
-    else if (t.dataset.playerFor) changeAccountPlayer(t);
+    if (t.id === 'import-file') {
+      if (state.busy) {
+        t.value = '';
+        return;
+      }
+      importFile(t);
+    } else if (t.id === 'f-player') {
+      toggleNewName(t.form);
+    } else if (t.dataset.roleFor) {
+      if (state.busy) {
+        const acc = state.adminProfiles && state.adminProfiles.find((x) => x.id === t.dataset.roleFor);
+        if (acc) t.value = acc.role;
+        return;
+      }
+      changeRole(t);
+    } else if (t.dataset.playerFor) {
+      if (state.busy) {
+        const acc = state.adminProfiles && state.adminProfiles.find((x) => x.id === t.dataset.playerFor);
+        if (acc) t.value = acc.playerId || '';
+        return;
+      }
+      changeAccountPlayer(t);
+    }
   });
 
   backBtn.addEventListener('click', () => goBack());
