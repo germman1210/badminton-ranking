@@ -1,7 +1,7 @@
 # 羽球排名：管理員手冊
 
 這份文件寫給管理員：負責設定、維護這個網站，以及處理成員問題的人。
-一般球友的使用說明請看 [user.md](user.md)。
+一般球友的使用說明請看 [README.md](README.md)。
 
 ## 常用網址
 
@@ -166,5 +166,5 @@ supabase/schema.sql     資料表、權限規則、資料庫函式
 tests/test.html         單元測試，用瀏覽器打開就會執行
 tests/fake-supabase.js  自動化測試用的假資料庫（模擬 schema.sql 的權限規則）
 administrator.md        管理員手冊（這份）
-user.md                 使用者說明
+README.md               使用者說明（GitHub 專案首頁會直接顯示）
 ```
