@@ -137,7 +137,7 @@
   }
 
   function needConfigCard() {
-    return emptyCard('還沒有連接資料庫', '請依照 README 的步驟建立 Supabase 專案，並填寫 js/config.js。');
+    return emptyCard('還沒有連接資料庫', '請依照 administrator.md 的步驟建立 Supabase 專案，並填寫 js/config.js。');
   }
 
   /** 還沒有資料可以顯示時的畫面（設定、載入中、載入失敗） */
@@ -366,7 +366,7 @@
   function updateBanner() {
     let html = '';
     if (!Api.isConfigured()) {
-      html = '還沒有連接資料庫，請依照 README 設定 js/config.js。';
+      html = '還沒有連接資料庫，請依照 administrator.md 設定 js/config.js。';
     } else if (!state.online && state.loaded) {
       html = `目前離線${state.syncedAt ? `，顯示 ${fmtTime(state.syncedAt)} 的資料` : ''}，暫時無法修改。` +
         '<button type="button" class="link-btn" data-action="refresh">重試</button>';
@@ -1341,7 +1341,7 @@
 
   function accountCardHtml() {
     if (!Api.isConfigured()) {
-      return '<section class="card"><h3>帳號</h3><p>還沒有連接資料庫，請依照 README 設定 js/config.js。</p></section>';
+      return '<section class="card"><h3>帳號</h3><p>還沒有連接資料庫，請依照 administrator.md 設定 js/config.js。</p></section>';
     }
     if (!state.user) {
       return `<section class="card">
